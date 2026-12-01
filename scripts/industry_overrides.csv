@@ -65,6 +65,7 @@ ATEN,Cyber Security,Technology
 RDWR,Cyber Security,Technology
 NTSK,Cyber Security,Technology
 TLS,Cyber Security,Technology
+OSPN,Cyber Security,Technology
 BLSH,Crypto - Blockchain,Financial Services
 COIN,Crypto - Blockchain,Financial Services
 RKLB,Space,Industrials
@@ -194,3 +195,4 @@ STRZ,Streaming,Communication Services
 ANGX,Streaming,Communication Services
 LVO,Streaming,Communication Services
 VTMX,REIT - Diversified,Real Estate
+POM,Health Information Services,Healthcare

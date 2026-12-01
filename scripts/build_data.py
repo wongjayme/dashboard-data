@@ -101,6 +101,12 @@ DIST_MA_COMBOS = [
     ("EMA", 5), ("EMA", 8), ("EMA", 10), ("EMA", 21), ("EMA", 50), ("EMA", 65), ("EMA", 150), ("EMA", 200),
 ]
 
+# Market-page breadth cards (market.js renderMarketMA) show a hover comparison vs earlier days.
+# BREADTH_MAS must match the four cards there; BREADTH_LOOKBACKS are trading bars back (1 = prior day,
+# 5 = one week, same convention as the 1W return above).
+BREADTH_MAS       = [("SMA", 5), ("EMA", 21), ("SMA", 50), ("SMA", 200)]
+BREADTH_LOOKBACKS = (1, 5)
+
 # ---------------------------------------------------------------------------
 # Supplemental tickers — always included regardless of CSV contents.
 # Add any ticker missing from your nightly CSV feed here.
@@ -219,6 +225,14 @@ def calculate_dist_ma(close: pd.Series, ma_type: str, period: int) -> float | No
         return round(((current - ma) / ma) * 100, 2)
     except Exception:
         return None
+
+
+def calculate_dist_ma_back(close: pd.Series, ma_type: str, period: int, back: int) -> float | None:
+    """Same as calculate_dist_ma, but as of `back` trading bars ago (back=1 -> the prior bar)."""
+    n = len(close) - back
+    if back <= 0 or n < period:
+        return None
+    return calculate_dist_ma(close.iloc[:n], ma_type, period)
 
 
 def calculate_ma_value(close: pd.Series, ma_type: str, period: int) -> float | None:
@@ -455,6 +469,41 @@ def compute_metrics(ticker: str, hist: pd.DataFrame, spy_hist: pd.DataFrame) -> 
         except Exception:
             pass
 
+        # Multi-day relative volume: mean of the last N bars vs mean of the prior 50 bars
+        vol_5d_vs_50d  = None
+        vol_10d_vs_50d = None
+        try:
+            if len(hist) >= 55:
+                recent_5 = hist["Volume"].iloc[-5:].mean()
+                base_5   = hist["Volume"].iloc[-55:-5].mean()
+                if base_5 and base_5 > 0 and not pd.isna(base_5) and not pd.isna(recent_5):
+                    vol_5d_vs_50d = round(float(recent_5) / float(base_5), 2)
+        except Exception:
+            pass
+        try:
+            if len(hist) >= 60:
+                recent_10 = hist["Volume"].iloc[-10:].mean()
+                base_10   = hist["Volume"].iloc[-60:-10].mean()
+                if base_10 and base_10 > 0 and not pd.isna(base_10) and not pd.isna(recent_10):
+                    vol_10d_vs_50d = round(float(recent_10) / float(base_10), 2)
+        except Exception:
+            pass
+
+        # Last bar volume + its % difference vs the 50-bar average volume (the 50 bars include the last bar,
+        # same as the chart label): ((last volume / 50-bar average volume) - 1) * 100
+        vol_last    = None
+        vol_pct_chg = None
+        try:
+            _lv = hist["Volume"].iloc[-1]
+            if not pd.isna(_lv):
+                vol_last = int(_lv)
+                if len(hist) >= 50:
+                    _avg50 = hist["Volume"].iloc[-50:].mean()
+                    if _avg50 and _avg50 > 0 and not pd.isna(_avg50):
+                        vol_pct_chg = round((float(_lv) / float(_avg50) - 1) * 100, 2)
+        except Exception:
+            pass
+
         # U/D Volume Ratio: sum of up-day volume / sum of down-day volume over 20 and 50 days
         ud_vol_ratio_20 = None
         ud_vol_ratio_50 = None
@@ -478,6 +527,19 @@ def compute_metrics(ticker: str, hist: pd.DataFrame, spy_hist: pd.DataFrame) -> 
         dist_ma = {
             ma_type + str(period): calculate_dist_ma(close, ma_type, period)
             for ma_type, period in DIST_MA_COMBOS
+        }
+
+        # Breadth history for the market-page MA cards: dist_ma of the 4 card MAs as of 1 and 5 bars ago.
+        # Internal only - main() aggregates it into snapshot["ma_breadth_prev"] and strips "_brd" from the row.
+        brd = {
+            "n": len(close),
+            "d": {
+                back: {
+                    ma_type + str(period): calculate_dist_ma_back(close, ma_type, period, back)
+                    for ma_type, period in BREADTH_MAS
+                }
+                for back in BREADTH_LOOKBACKS
+            },
         }
 
         # Slope/MA for all combos: % change of the MA over a scaled lookback
@@ -902,11 +964,16 @@ def compute_metrics(ticker: str, hist: pd.DataFrame, spy_hist: pd.DataFrame) -> 
             "cr_m":      cr_m,
             "adr_pct":   adr_pct,
             "rel_vol":        rel_vol,
+            "vol_5d_vs_50d":  vol_5d_vs_50d,
+            "vol_10d_vs_50d": vol_10d_vs_50d,
+            "vol_last":       vol_last,
+            "vol_pct_chg":    vol_pct_chg,
             "hv1_age":        hv1_age,
             "rs_high_age":    rs_high_age,
             "ud_vol_ratio_20": ud_vol_ratio_20,
             "ud_vol_ratio_50": ud_vol_ratio_50,
             "dist_ma":   dist_ma,
+            "_brd":      brd,
             "slope_ma":  slope_ma,
             "ma_val":    ma_val,
             "ma_crossovers":       list(ma_crossovers),
@@ -994,6 +1061,41 @@ def fetch_history_batch(tickers: list[str], max_workers: int = 10) -> dict[str, 
 # ---------------------------------------------------------------------------
 # JSON sanitize
 # ---------------------------------------------------------------------------
+
+def build_ma_breadth_prev(all_rows: list[dict], spy_hist: pd.DataFrame | None) -> dict:
+    """Aggregate per-stock `_brd` history into market-wide above/total counts per card per lookback.
+    Pops `_brd` from every row so it never reaches snapshot.json."""
+    out: dict = {"dates": {}, "counts": {}}
+    brds = [r.pop("_brd", None) for r in all_rows]
+    brds = [b for b in brds if b]
+
+    for back in BREADTH_LOOKBACKS:
+        counts = {"SMA5": [0, 0], "EMA21": [0, 0], "SMA50": [0, 0], "SMA200": [0, 0]}  # [above, total]
+        for b in brds:
+            if b["n"] <= back:
+                continue  # stock had no bar that far back
+            d = b["d"][back]
+            d50 = d.get("SMA50")
+            above50 = d50 is not None and d50 > 0
+            for key in ("SMA5", "EMA21"):
+                counts[key][1] += 1
+                v = d.get(key)
+                if v is not None and v > 0 and above50:
+                    counts[key][0] += 1
+            for key in ("SMA50", "SMA200"):
+                v = d.get(key)
+                if v is None:
+                    continue
+                counts[key][1] += 1
+                if v > 0:
+                    counts[key][0] += 1
+        out["counts"][str(back)] = {k: {"above": v[0], "total": v[1]} for k, v in counts.items()}
+        if spy_hist is not None and len(spy_hist) > back:
+            out["dates"][str(back)] = spy_hist.index[-1 - back].strftime("%Y-%m-%d")
+    if spy_hist is not None and len(spy_hist):
+        out["dates"]["0"] = spy_hist.index[-1].strftime("%Y-%m-%d")
+    return out
+
 
 def sanitize(obj):
     """Recursively strip NaN/Inf and convert numpy scalars for JSON serialization."""
@@ -1434,12 +1536,22 @@ def main():
     for sector in sector_to_industries:
         sector_to_industries[sector].sort()
 
+    # 8a. Market-wide MA breadth as of 1 / 5 trading bars ago (hover comparison on the market-page cards).
+    # Counts mirror market.js renderMarketMA exactly, using each stock's dist_ma at the earlier bar:
+    #   5 SMA / 21 EMA cards: above = above that MA AND above the 50 SMA; total = every stock that had a bar then
+    #                         (below = total - above, same as the card)
+    #   50 SMA / 200 SMA cards: above = dist > 0, below = dist <= 0, over stocks where that MA exists; total = above + below
+    ma_breadth_prev = build_ma_breadth_prev(
+        [r for rows in by_industry.values() for r in rows], spy_hist
+    )
+
     # 8. Assemble and write outputs
     snapshot = {
         "built_at":         datetime.utcnow().isoformat() + "Z",
         "by_industry":      dict(by_industry),
         "column_ranges":    column_ranges,
         "industry_summary": industry_summary,
+        "ma_breadth_prev":  ma_breadth_prev,
     }
     meta = {
         "sector_to_industries": dict(sector_to_industries),
