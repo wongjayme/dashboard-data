@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import time
 import warnings
 from collections import defaultdict
@@ -30,6 +31,10 @@ from datetime import datetime
 
 import numpy as np
 import pandas as pd
+from pandas.tseries.holiday import (
+    AbstractHolidayCalendar, GoodFriday, Holiday, USLaborDay, USMartinLutherKingJr,
+    USMemorialDay, USPresidentsDay, USThanksgivingDay, nearest_workday, sunday_to_monday,
+)
 import yfinance as yf
 
 warnings.filterwarnings("ignore")
@@ -54,6 +59,7 @@ STALE_MAX_CALENDAR_DAYS = 4
 # HV1 (highest volume in 1 year) — lookback window and how many recent bars to scan for a print.
 HV1_WINDOW        = 252   # prior sessions a bar must out-volume (strictly greater than the max)
 HV1_LOOKBACK_BARS = 10    # hv1_age is null if the last print is older than this (ages 0..9)
+GAP_LOOKBACK_BARS = 10    # gap_hist holds the true-gap % for this many most recent bars (index 0 = today)
 
 # RS line (stock close / ^GSPC close) new-high recency. Same 252-bar window, tie rule (>=) and 0..9 age scale as
 # new_52wk_high / hv1_age. RSNH_FFILL_LIMIT = max consecutive missing stock bars (vs the S&P calendar) that get filled.
@@ -141,9 +147,69 @@ if os.path.exists(_INDUSTRY_OVERRIDES_CSV):
 # Universe loading
 # ---------------------------------------------------------------------------
 
+COMPANY_NAME_COLUMNS = (
+    "companyname", "company", "name", "securityname", "stockname", "tickername",
+    "symbolname", "issuername", "instrumentname", "longname", "shortname",
+    "securitydescription", "symboldescription", "tickerdescription", "description",
+)
+_COMPANY_NAMES_CSV = os.path.join(os.path.dirname(__file__), "Companynames.csv")
+
+
+def normalized_column(key: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(key).lower())
+
+
+def company_name_from_fields(fields: dict) -> str | None:
+    """Select a non-empty company name from common CSV or fundamentals fields."""
+    normalized = {normalized_column(key): value for key, value in fields.items()}
+    for key in COMPANY_NAME_COLUMNS:
+        value = normalized.get(key)
+        if isinstance(value, str):
+            value = value.strip()
+            if value and value.lower() not in {"nan", "none", "n/a", "null", "-"}:
+                return value
+    return None
+
+
+def load_company_names(path: str = _COMPANY_NAMES_CSV) -> dict[str, str]:
+    """Read the optional, locally maintained ticker-to-company-name directory."""
+    if not os.path.isfile(path):
+        print("Companynames.csv not found; using universe/fundamentals names only")
+        return {}
+    try:
+        df = pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+        columns = {normalized_column(col): col for col in df.columns}
+        ticker_col = next((columns[key] for key in ("ticker", "symbol", "stocksymbol", "stockticker")
+                           if key in columns), None)
+        if ticker_col is None or not any(key in columns for key in COMPANY_NAME_COLUMNS):
+            raise ValueError("expected a Ticker or Symbol column and a Company or Name column")
+        names: dict[str, str] = {}
+        conflicts = 0
+        for row in df.to_dict("records"):
+            ticker = row[ticker_col].strip().upper()
+            name = company_name_from_fields(row)
+            if not ticker or not name:
+                continue
+            if ticker in names and names[ticker] != name:
+                conflicts += 1
+            names.setdefault(ticker, name)
+        print(f"Loaded {len(names)} company names from Companynames.csv")
+        if conflicts:
+            print(f"Warning: {conflicts} conflicting duplicate name rows; kept the first name for each ticker")
+        return names
+    except (OSError, ValueError, UnicodeError) as exc:
+        print(f"Warning: could not read Companynames.csv: {exc}")
+        return {}
+
+
+def resolve_company_name(ticker: str, names: dict[str, str], universe_row: dict, fund: dict | None) -> str | None:
+    return (names.get(ticker.strip().upper()) or company_name_from_fields(universe_row)
+            or company_name_from_fields(fund or {}))
+
+
 def load_universe(csv_url: str) -> pd.DataFrame:
     """Download and validate the stock universe CSV."""
-    print(f"Fetching universe CSV: {csv_url}")
+    print("Fetching universe CSV...")
     df = pd.read_csv(csv_url)
 
     required = {"Ticker", "Sector", "Industry"}
@@ -187,6 +253,9 @@ def load_universe(csv_url: str) -> pd.DataFrame:
 
     df["Ticker"] = df["Ticker"].astype(str).str.strip()
     df = df[df["Ticker"] != ""].reset_index(drop=True)
+    # Keep a consistent text name field even when the feed has no names, so
+    # supplemental rows with explicit names can be merged in the same column.
+    df["name"] = [company_name_from_fields(row) for row in df.to_dict("records")]
     return df
 
 
@@ -284,10 +353,10 @@ def calculate_adr_pct(hist: pd.DataFrame, period: int = 20) -> float | None:
     return None
 
 
-def calculate_rsi14(close: pd.Series, period: int = 14) -> float | None:
-    """Wilder's RSI: SMA seed for first `period` bars, then RMA smoothing."""
+def calculate_rsi14(close: pd.Series, period: int = 14) -> tuple[float | None, dict | None]:
+    """Return Wilder's RSI and the inputs needed to extend it by one session."""
     if len(close) < period + 1:
-        return None
+        return None, None
     try:
         delta  = close.diff().iloc[1:].values
         gains  = np.where(delta > 0,  delta, 0.0)
@@ -300,12 +369,14 @@ def calculate_rsi14(close: pd.Series, period: int = 14) -> float | None:
             avg_gain = (avg_gain * (period - 1) + gains[i]) / period
             avg_loss = (avg_loss * (period - 1) + losses[i]) / period
 
-        if avg_loss == 0:
-            return 100.0
-        rs = avg_gain / avg_loss
-        return round(100 - (100 / (1 + rs)), 2)
+        rsi = 100.0 if avg_loss == 0 else round(100 - 100 / (1 + avg_gain / avg_loss), 2)
+        return rsi, {
+            "close": float(close.iloc[-1]),
+            "avgGain": float(avg_gain),
+            "avgLoss": float(avg_loss),
+        }
     except Exception:
-        return None
+        return None, None
 
 
 def calculate_spark_series(close: pd.Series, window: int = SPARK_WINDOW, points: int = SPARK_POINTS) -> list[float] | None:
@@ -338,8 +409,13 @@ def _naive_date_index(idx) -> pd.DatetimeIndex:
 
 
 def calc_rs_high_age(close: pd.Series, spy_close: pd.Series) -> int | None:
+    return calc_rs_high_stats(close, spy_close)[0]
+
+
+def calc_rs_high_stats(close: pd.Series, spy_close: pd.Series) -> tuple[int | None, float | None]:
     """Sessions since the stock's RS line (stock close / ^GSPC close) last closed at a new 252-session high.
     0 = the stock's last bar, None = no RS-line high in the last RSNH_LOOKBACK_BARS bars.
+    Also return the maximum of the latest 252 ratios for the next session's live scan.
 
     - Stock and ^GSPC are matched by DATE (reindex), never by position, and "today" is the stock's own last bar.
     - A bar is a new high if its RS >= the max of the prior RSNH_WINDOW bars (ties count, like new_52wk_high).
@@ -352,20 +428,100 @@ def calc_rs_high_age(close: pd.Series, spy_close: pd.Series) -> int | None:
     stock = stock[~stock.index.duplicated(keep="last")].dropna()
     spx   = spx[~spx.index.duplicated(keep="last")].dropna()
     if stock.empty or spx.empty:
-        return None
+        return None, None
+    bench_day = spx.index[-1]
     spx     = spx[spx.index <= stock.index[-1]]
     aligned = stock.reindex(spx.index)
     real    = aligned.notna().to_numpy()
     rs      = aligned.ffill(limit=RSNH_FFILL_LIMIT) / spx
+    window = rs.iloc[-RSNH_WINDOW:]
+    next_high = None
+    if stock.index[-1] == bench_day and len(window) == RSNH_WINDOW and np.isfinite(window).all() and (window > 0).all():
+        next_high = float(window.max())
     prior_max = rs.shift(1).rolling(RSNH_WINDOW, min_periods=RSNH_WINDOW).max()
     is_high   = (rs >= prior_max).to_numpy() & real      # NaN comparisons evaluate to False
     for age in range(min(RSNH_LOOKBACK_BARS, len(is_high))):
         if is_high[-1 - age]:
-            return age
-    return None
+            return age, next_high
+    return None, next_high
 
 
-def compute_metrics(ticker: str, hist: pd.DataFrame, spy_hist: pd.DataFrame) -> dict | None:
+def ants_ages(hist: pd.DataFrame) -> list[int]:
+    """Daily PatternDetector.ants defaults. Age zero is the latest completed bar."""
+    bars = hist.iloc[-49:]  # 30 bars for the oldest signal plus 19 more sessions
+    prices = bars["Close"].tolist()
+    volumes = bars["Volume"].tolist()
+    ages = []
+    for end in range(len(prices), 29, -1):
+        base = prices[end-16]
+        if not (base > 0 and (prices[end-1] - base) / base * 100 >= 20):
+            continue
+        if sum(prices[i] > prices[i-1] for i in range(end-15, end)) < 12:
+            continue
+        prior = sum(volumes[end-30:end-15]) / 15
+        recent = sum(volumes[end-15:end]) / 15
+        if not (prior > 0 and (recent - prior) / prior * 100 >= 20):
+            continue
+        # The chart compares two seven-session halves, skipping the oldest day.
+        if sum(volumes[end-7:end]) > sum(volumes[end-14:end-7]):
+            ages.append(len(prices) - end)
+    return ages
+
+
+def scan_reference(hist: pd.DataFrame) -> dict:
+    """Inputs for the next session, using the same offsets as compute_metrics."""
+    close, high, low = hist["Close"], hist["High"], hist["Low"]
+    def value(series, n):
+        return round(float(series.iloc[-n]), 6) if len(series) >= n else None
+    return {
+        "day": hist.index[-1].strftime("%Y-%m-%d"),
+        "high": value(high, 1), "low": value(low, 1),
+        "highs": {key: round(float(high.iloc[-n:].max()), 6)
+                  for key, n in NEW_HIGH_WINDOWS.items() if len(high) >= n},
+        # Adding the next session shifts each negative offset by one.
+        "bases": {key: value(close, n) for key, n in
+                  (("1w", 5), ("1m", 21), ("3m", 62), ("6m", 125), ("1y", 251))},
+        "outgoing": {str(n): value(close, n) for kind, n in DIST_MA_COMBOS
+                     if kind == "SMA" and n <= len(close)},
+        "adrSum": round(float((high - low).iloc[-19:].sum()), 6),
+        "adrCount": min(19, len(hist)),
+        "avgRange10": float((high - low).iloc[-10:].mean()) if len(hist) >= 10 else None,
+    }
+
+
+class EquityHolidays(AbstractHolidayCalendar):
+    rules = [
+        Holiday("New Year", month=1, day=1, observance=sunday_to_monday),
+        USMartinLutherKingJr, USPresidentsDay, GoodFriday, USMemorialDay,
+        Holiday("Juneteenth", month=6, day=19, observance=nearest_workday),
+        Holiday("Independence Day", month=7, day=4, observance=nearest_workday),
+        USLaborDay, USThanksgivingDay,
+        Holiday("Christmas", month=12, day=25, observance=nearest_workday),
+    ]
+
+
+def alert_calendar(as_of: pd.Timestamp) -> tuple[dict[str, pd.Timestamp], pd.Timestamp]:
+    """Completed candle closes and the next session close, fixed before downloading bars."""
+    today = as_of.tz_convert("America/New_York").tz_localize(None).normalize()
+    start, end = today - pd.Timedelta(days=45), today + pd.Timedelta(days=8)
+    days = pd.bdate_range(start, end).difference(EquityHolidays().holidays(start, end))
+    short_fridays = USThanksgivingDay.dates(start, end) + pd.Timedelta(days=1)
+    closes = {}
+    for day, following in zip(days, days[1:]):
+        early = day in short_fridays or (day.month, day.day) in {(7, 3), (12, 24)}
+        close = day.tz_localize("America/New_York") + pd.Timedelta(hours=13 if early else 16)
+        if close > as_of:
+            return closes, close
+        closes["d"] = close
+        if day.to_period("W-FRI") != following.to_period("W-FRI"):
+            closes["w"] = close
+        if day.month != following.month:
+            closes["m"] = close
+    raise ValueError("No upcoming equity session in calendar window")
+
+
+def compute_metrics(ticker: str, hist: pd.DataFrame, spy_hist: pd.DataFrame,
+                    alert_closes: dict | None = None) -> dict | None:
     """Compute all price-derived metrics for a single ticker."""
     try:
         hist = hist.dropna(subset=["Close", "Open", "High", "Low"])
@@ -605,7 +761,8 @@ def compute_metrics(ticker: str, hist: pd.DataFrame, spy_hist: pd.DataFrame) -> 
 
         # Narrow range metrics
         # range_vs_adr: today's H-L range as % of price, divided by ADR% — ratio of today vs average
-        # range_rank: how many consecutive prior days today's range is narrower than (up to 20)
+        # range_rank: number of consecutive prior bars with a strictly wider range (up to 19).
+        # The current bar counts toward NR(N), so the scanner tests rank >= N - 1.
         range_vs_adr = None
         range_rank   = None
         try:
@@ -614,15 +771,15 @@ def compute_metrics(ticker: str, hist: pd.DataFrame, spy_hist: pd.DataFrame) -> 
                 range_vs_adr = round(today_range_pct / adr_pct * 100, 1)  # e.g. 45 means 45% of ADR
             if len(hist) >= 2:
                 today_hl = _h - _l
-                max_lookback = min(20, len(hist) - 1)
+                # Calculate the existing high-low ranges in one vectorized operation.
+                prior_ranges = hist["High"].to_numpy()[-20:-1] - hist["Low"].to_numpy()[-20:-1]
                 rank = 0
-                for k in range(1, max_lookback + 1):
-                    prev_hl = hist["High"].iloc[-1 - k] - hist["Low"].iloc[-1 - k]
+                for prev_hl in reversed(prior_ranges):
                     if today_hl < prev_hl:
-                        rank = k
+                        rank += 1
                     else:
                         break
-                range_rank = rank  # e.g. 7 means today is narrowest of last 7 days
+                range_rank = rank  # e.g. 6 means today is the strict NR7 (or longer).
         except Exception:
             pass
 
@@ -644,6 +801,33 @@ def compute_metrics(ticker: str, hist: pd.DataFrame, spy_hist: pd.DataFrame) -> 
                     gap_pct = 0.0
         except Exception:
             pass
+
+        # Gap history: the same true-gap % as gap_pct, for each of the last GAP_LOOKBACK_BARS bars.
+        # gap_hist[0] = today (identical to gap_pct), [1] = yesterday, ... Powers the scan's "gapped within N days" filter.
+        # An entry is null when that bar has no prior bar to compare against. Same rule as gap_pct above:
+        # gap up = open above prior high (+%), gap down = open below prior low (-%), otherwise 0.
+        gap_hist = []
+        try:
+            _gh_open = hist["Open"].to_numpy()
+            _gh_high = hist["High"].to_numpy()
+            _gh_low  = hist["Low"].to_numpy()
+            for _gh_age in range(GAP_LOOKBACK_BARS):
+                _gh_i = len(hist) - 1 - _gh_age
+                if _gh_i < 1:
+                    gap_hist.append(None)
+                    continue
+                _gh_o, _gh_ph, _gh_pl = _gh_open[_gh_i], _gh_high[_gh_i - 1], _gh_low[_gh_i - 1]
+                if _gh_ph > 0 and _gh_pl > 0:
+                    if _gh_o > _gh_ph:
+                        gap_hist.append(round(float((_gh_o - _gh_ph) / _gh_ph * 100), 2))
+                    elif _gh_o < _gh_pl:
+                        gap_hist.append(round(float((_gh_o - _gh_pl) / _gh_pl * 100), 2))
+                    else:
+                        gap_hist.append(0.0)
+                else:
+                    gap_hist.append(None)
+        except Exception:
+            gap_hist = []
 
         # Inside day: today's high < prev high AND today's low > prev low
         inside_day = bool(
@@ -820,6 +1004,28 @@ def compute_metrics(ticker: str, hist: pd.DataFrame, spy_hist: pd.DataFrame) -> 
         weekly_patterns  = detect_patterns(weekly_hist)
         monthly_patterns = detect_patterns(monthly_hist)
 
+        # Scans keep their developing candles. Alerts need the last completed
+        # period, even when the next week or month has already started.
+        closed_patterns = {}
+        for tf, stamp in (alert_closes or {}).items():
+            day = stamp.tz_localize(None).normalize()
+            if hist.index.tz is not None:
+                day = day.tz_localize(hist.index.tz)
+            if day not in hist.index:
+                continue
+            if tf == "d":
+                flags = detect_patterns(hist.loc[:day].tail(12))
+            else:
+                series, current_flags = ((weekly_hist, weekly_patterns) if tf == "w"
+                                         else (monthly_hist, monthly_patterns))
+                offset = pd.offsets.Week(weekday=4) if tf == "w" else pd.offsets.MonthEnd()
+                label = offset.rollforward(day)
+                flags = current_flags if label == series.index[-1] else detect_patterns(series.loc[:label])
+            closed_patterns[tf] = {
+                "keys": [key for key, matched in flags.items() if matched],
+                "price": round(float(close.loc[day]), 2),
+            }
+
         # Weekly and monthly closing range
         def calc_cr(h: pd.DataFrame):
             if len(h) < 1:
@@ -898,15 +1104,24 @@ def compute_metrics(ticker: str, hist: pd.DataFrame, spy_hist: pd.DataFrame) -> 
 
         # RS line new-high recency (stock close / ^GSPC close at a new 252-session high) - see calc_rs_high_age.
         # Null when ^GSPC is unavailable, history is short/gappy, or there is no RS high in the last 10 bars.
-        rs_high_age = None
+        rs_high_age = rs_high_252 = None
         try:
             if spy_hist is not None:
-                rs_high_age = calc_rs_high_age(hist["Close"], spy_hist["Close"])
+                rs_high_age, rs_high_252 = calc_rs_high_stats(hist["Close"], spy_hist["Close"])
         except Exception:
             pass
 
+        rsi14, rsi_state = calculate_rsi14(close)
+        scan_ref = scan_reference(hist)
+        scan_ref["rsHigh252"] = rs_high_252
+        if rsi_state is not None:
+            scan_ref["rsi14"] = rsi_state
+
         return {
             "price":      round(float(current), 2),
+            "from_open_pct": round(float((_c / _o - 1) * 100), 2) if _o > 0 and _c > 0 else None,
+            "scan_ref":   scan_ref,
+            "closed_patterns": closed_patterns,
             "inside_day": inside_day,
             "double_inside_day": double_inside_day,
             "outside_day": outside_day,
@@ -969,6 +1184,7 @@ def compute_metrics(ticker: str, hist: pd.DataFrame, spy_hist: pd.DataFrame) -> 
             "vol_last":       vol_last,
             "vol_pct_chg":    vol_pct_chg,
             "hv1_age":        hv1_age,
+            "ants_ages":      ants_ages(hist),
             "rs_high_age":    rs_high_age,
             "ud_vol_ratio_20": ud_vol_ratio_20,
             "ud_vol_ratio_50": ud_vol_ratio_50,
@@ -979,9 +1195,10 @@ def compute_metrics(ticker: str, hist: pd.DataFrame, spy_hist: pd.DataFrame) -> 
             "ma_crossovers":       list(ma_crossovers),
             "price_ma_crossovers": list(price_ma_crossovers),
             "gap_pct":             gap_pct,
+            "gap_hist":            gap_hist,
             "range_vs_adr":        range_vs_adr,
             "range_rank":          range_rank,
-            "rsi14":               calculate_rsi14(close),
+            "rsi14":               rsi14,
         }
     except Exception as e:
         print(f"  Metric error [{ticker}]: {e}")
@@ -1110,11 +1327,26 @@ def sanitize(obj):
     return obj
 
 
+def assign_industry_rs_percentiles(summaries):
+    """Rank clipped excess returns across all eligible industries for each horizon."""
+    for period in ("3m", "6m"):
+        field = f"avg_vs_spy_{period}_clip"
+        values = pd.Series({name: row.get(field) for name, row in summaries.items()}, dtype=float)
+        ranks = values.where(np.isfinite(values)).rank(method="average")
+        count = ranks.count()
+        for name, rank in ranks.items():
+            score = None
+            if pd.notna(rank):
+                # Match Math.round in the legacy snapshot reader, including half points.
+                score = 50 if count == 1 else 1 + int(98 * (rank - 1) / (count - 1) + 0.5)
+            summaries[name][f"rs_{period}"] = score
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
-def main():
+def main(*, benchmark_history=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--out-dir",           default="data",                      help="Output directory")
     parser.add_argument("--csv-url",           default=DEFAULT_CSV_URL,             help="URL of RS stock universe CSV")
@@ -1142,6 +1374,7 @@ def main():
 
     # 1. Load & filter universe
     universe = load_universe(args.csv_url)
+    company_names = load_company_names()
     industry_rs_map = load_industry_rs(INDUSTRIES_CSV_URL)
 
     # Inject supplemental tickers (bypass all filters — manually curated)
@@ -1150,6 +1383,7 @@ def main():
         new_rows = [t for t in SUPPLEMENTAL_TICKERS if t["Ticker"] not in existing]
         if new_rows:
             supplement_df = pd.DataFrame(new_rows)
+            supplement_df["name"] = [company_name_from_fields(row) for row in new_rows]
             # Ensure all expected columns exist (fill missing with NaN)
             for col in universe.columns:
                 if col not in supplement_df.columns:
@@ -1175,9 +1409,14 @@ def main():
     print(f"Universe after filters: {len(tickers)} stocks\n")
 
     # 2. SPX baseline
-    print("Fetching ^GSPC history...")
-    spy_hist  = yf.Ticker("^GSPC").history(period="14mo").dropna(subset=["Close"])
-    spy_last_date = spy_hist.index[-1]  # freshness reference — SPY always has today's bar
+    alert_closes, next_close = alert_calendar(pd.Timestamp.now(tz="UTC"))
+    if benchmark_history is None:
+        print("Fetching ^GSPC history...")
+        spy_hist = yf.Ticker("^GSPC").history(period="14mo").dropna(subset=["Close"])
+    else:
+        print("Using validated local SPX.IN history")
+        spy_hist = benchmark_history
+    spy_last_date = spy_hist.index[-1]
     if spy_last_date.tzinfo is not None:
         spy_last_date = spy_last_date.tz_localize(None)  # yf.Ticker().history() is tz-aware; normalize for safe subtraction
 
@@ -1224,7 +1463,7 @@ def main():
                   f"({last_date.date()}) — likely halted")
             continue
 
-        metrics = compute_metrics(ticker, hist, spy_hist)
+        metrics = compute_metrics(ticker, hist, spy_hist, alert_closes)
         if metrics is None:
             skipped += 1
             continue
@@ -1264,6 +1503,7 @@ def main():
 
         # Merge fundamental fields if available
         fund = fundamentals_cache.get(ticker)
+        row["name"] = resolve_company_name(ticker, company_names, csv_row, fund)
         if fund:
             row["eps_this_y_pct"]    = fund.get("eps_this_y_pct")
             row["eps_next_y_pct"]    = fund.get("eps_next_y_pct")
@@ -1275,6 +1515,16 @@ def main():
             row["ps_ratio"]          = fund.get("ps_ratio")
             row["peg_ratio"]         = fund.get("peg_ratio")
             row["earnings_date"]     = fund.get("earnings_date")
+            # Price-based ratios go stale between weekly fundamental builds. Rescale them from the
+            # price Finviz had at scrape time (fund_price) to tonight's close. Non-positive values
+            # (negative / no earnings) are left alone. No fund_price (older fundamentals.json) -> unchanged.
+            _fund_price = fund.get("fund_price")
+            _close_now  = row.get("price")
+            if _fund_price and _fund_price > 0 and _close_now and _close_now > 0:
+                _scale = _close_now / _fund_price
+                for _rk in ("fwd_pe", "ps_ratio", "peg_ratio"):
+                    if row[_rk] is not None and row[_rk] > 0:
+                        row[_rk] = round(row[_rk] * _scale, 2)
         else:
             row["eps_this_y_pct"]    = None
             row["eps_next_y_pct"]    = None
@@ -1520,23 +1770,13 @@ def main():
         return 1
 
     RS_THRESHOLDS_1M  = [(31.9,99),(16.9,95),(9.5,90),(4.6,80),(0.9,70),(-0.2,60),(-2.1,50),(-3.5,40),(-4.5,30),(-5.9,20),(-8.6,10),(-20.5,1)]
-    RS_THRESHOLDS_3M  = [(65.0,99),(40.0,95),(25.0,90),(13.0,80),(11.0,70),(7.0,60),(4.0,50),(0.0,40),(-3.0,30),(-6.0,20),(-11.0,10),(-20.0,1)]
-    RS_THRESHOLDS_6M  = [(80.0,99),(55.0,95),(35.0,90),(20.0,80),(15.0,70),(10.0,60),(5.0,50),(0.0,40),(-5.0,30),(-10.0,20),(-18.0,10),(-30.0,1)]
+    assign_industry_rs_percentiles(industry_summary)
     for ind, s in industry_summary.items():
         s["rs_1m"]  = ind_rs_thresholds(s.get("avg_vs_spy_clip"),    RS_THRESHOLDS_1M)
-        s["rs_3m"]  = ind_rs_thresholds(s.get("avg_vs_spy_3m_clip"), RS_THRESHOLDS_3M)
-        s["rs_6m"]  = ind_rs_thresholds(s.get("avg_vs_spy_6m_clip"), RS_THRESHOLDS_6M)
         raw_pct = industry_rs_map.get(ind)
         s["rs_12m"] = int(round(raw_pct)) if raw_pct is not None else None
 
-    # 8. Sector → industries index
-    sector_to_industries: dict[str, list[str]] = defaultdict(list)
-    for industry, sector in industry_to_sector.items():
-        sector_to_industries[sector].append(industry)
-    for sector in sector_to_industries:
-        sector_to_industries[sector].sort()
-
-    # 8a. Market-wide MA breadth as of 1 / 5 trading bars ago (hover comparison on the market-page cards).
+    # 8. Market-wide MA breadth as of 1 / 5 trading bars ago (hover comparison on the market-page cards).
     # Counts mirror market.js renderMarketMA exactly, using each stock's dist_ma at the earlier bar:
     #   5 SMA / 21 EMA cards: above = above that MA AND above the 50 SMA; total = every stock that had a bar then
     #                         (below = total - above, same as the card)
@@ -1545,21 +1785,21 @@ def main():
         [r for rows in by_industry.values() for r in rows], spy_hist
     )
 
-    # 8. Assemble and write outputs
+    # Report coverage explicitly: missing names remain null, not fake names.
+    named = sum(bool(row.get("name")) for rows in by_industry.values() for row in rows)
+    total = sum(len(rows) for rows in by_industry.values())
+    print(f"Company name coverage: {named}/{total} stocks")
+
+    # Assemble the snapshot
     snapshot = {
+        "next_session_close": int(next_close.timestamp() * 1000),
+        "pattern_closes": {tf: int(stamp.timestamp() * 1000) for tf, stamp in alert_closes.items()},
         "built_at":         datetime.utcnow().isoformat() + "Z",
         "by_industry":      dict(by_industry),
         "column_ranges":    column_ranges,
         "industry_summary": industry_summary,
+        "industry_rs_3m_6m_percentiles": True,
         "ma_breadth_prev":  ma_breadth_prev,
-    }
-    meta = {
-        "sector_to_industries": dict(sector_to_industries),
-        "industry_to_sector":   industry_to_sector,
-        "all_sectors":          sorted(sector_to_industries.keys()),
-        "all_industries":       sorted(by_industry.keys()),
-        "default_industry":     sorted(by_industry.keys())[0] if by_industry else "",
-        "min_avg_volume":       MIN_AVG_VOLUME,
     }
 
     # 9. Build industries list with self-computed rank/percentile
